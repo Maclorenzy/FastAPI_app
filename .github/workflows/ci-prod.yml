@@ -1,0 +1,165 @@
+name: 🚀 CI — PROD
+
+on:
+  push:
+    branches: [main]
+
+env:
+  BACKEND_IMAGE: maclorenzy/fastapi-backend
+  FRONTEND_IMAGE: maclorenzy/fastapi-frontend
+  DOMAIN: fastapi_prod.laurenthoarau.cloud-ip.cc
+
+jobs:
+
+  test-backend:
+    name: 🧪 Tests Backend (strict + couverture)
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_pass
+          POSTGRES_DB: test_db
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: cd backend && pip install -r requirements.txt
+      - name: Tests avec couverture minimum 70%
+        run: |
+          cd backend
+          pytest tests/ -v \
+            --cov=app \
+            --cov-report=xml \
+            --cov-fail-under=70
+        env:
+          DATABASE_URL: postgresql://test_user:test_pass@localhost:5432/test_db
+          SECRET_KEY: ci-prod-test-secret
+          ENV: test
+
+  test-frontend:
+    name: 🧪 Tests Frontend
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: cd frontend && npm ci && npm test -- --watchAll=false --passWithNoTests
+
+  security-scan:
+    name: 🔒 Scan sécurité Trivy
+    runs-on: ubuntu-24.04
+    needs: test-backend
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t scan-backend ./backend
+      - uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: scan-backend
+          format: table
+          exit-code: "0"
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+
+  build-push:
+    name: 🐳 Build + Push Docker (PROD)
+    runs-on: ubuntu-24.04
+    needs: [test-backend, test-frontend, security-scan]
+    outputs:
+      sha: ${{ steps.sha.outputs.short }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: sha
+        run: echo "short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ${{ env.BACKEND_IMAGE }}:prod-latest
+            ${{ env.BACKEND_IMAGE }}:prod-${{ steps.sha.outputs.short }}
+            ${{ env.BACKEND_IMAGE }}:${{ github.ref_name }}-${{ steps.sha.outputs.short }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          push: true
+          tags: |
+            ${{ env.FRONTEND_IMAGE }}:prod-latest
+            ${{ env.FRONTEND_IMAGE }}:prod-${{ steps.sha.outputs.short }}
+          build-args: |
+            REACT_APP_API_URL=https://${{ env.DOMAIN }}/api
+            REACT_APP_ENV=production
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-prod:
+    name: 🚀 Deploy PROD (manuel ArgoCD)
+    runs-on: ubuntu-24.04
+    needs: build-push
+    # Environnement GitHub avec protection : validation humaine requise
+    environment:
+      name: production
+      url: https://fastapi_prod.laurenthoarau.cloud-ip.cc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Maclorenzy/FastAPI_k8s
+          token: ${{ secrets.K8S_MANIFESTS_PAT }}
+          path: k8s-repo
+
+      - name: MAJ tag prod
+        run: |
+          cd k8s-repo
+          SHA=${{ needs.build-push.outputs.sha }}
+          sed -i "s|newTag: prod-.*|newTag: prod-${SHA}|g" \
+            overlays/prod/kustomization.yaml
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add overlays/prod/kustomization.yaml
+          git commit -m "ci(prod): deploy prod-${SHA}
+
+          Deployed by : ${{ github.actor }}
+          Source commit : ${{ github.sha }}
+          Run ID : ${{ github.run_id }}"
+          git push
+
+      - name: Créer Release GitHub
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "v${{ github.run_number }}-${{ needs.build-push.outputs.sha }}"
+          name: "Release #${{ github.run_number }} — ${{ needs.build-push.outputs.sha }}"
+          body: |
+            ## 🚀 Déploiement Production
+
+            | Champ | Valeur |
+            |-------|--------|
+            | **Commit** | `${{ github.sha }}` |
+            | **Auteur** | ${{ github.actor }} |
+            | **Backend** | `maclorenzy/fastapi-backend:prod-${{ needs.build-push.outputs.sha }}` |
+            | **Frontend** | `maclorenzy/fastapi-frontend:prod-${{ needs.build-push.outputs.sha }}` |
+            | **URL** | https://fastapi_prod.laurenthoarau.cloud-ip.cc |
+
+            > ℹ️ ArgoCD doit être synchronisé manuellement :
+            > ```bash
+            > argocd app sync fastapi-prod
+            > ```
+          generate_release_notes: true

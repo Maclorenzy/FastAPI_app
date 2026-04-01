@@ -1,33 +1,64 @@
-import sentry_sdk
+import os
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
-from fastapi.routing import APIRoute
-from starlette.middleware.cors import CORSMiddleware
+from fastapi.middleware.cors import CORSMiddleware
+from app.database import engine, Base
+from app.api.routes import health
 
-from app.api.main import api_router
-from app.core.config import settings
+# Mapping environnement → domaine
+ENVIRONMENT = os.getenv("ENV", "development")
+DOMAINS = {
+    "development": "fastapi_dev.laurenthoarau.cloud-ip.cc",
+    "staging":     "fastapi_staging.laurenthoarau.cloud-ip.cc",
+    "production":  "fastapi_prod.laurenthoarau.cloud-ip.cc",
+}
 
-
-def custom_generate_unique_id(route: APIRoute) -> str:
-    return f"{route.tags[0]}-{route.name}"
-
-
-if settings.SENTRY_DSN and settings.ENVIRONMENT != "local":
-    sentry_sdk.init(dsn=str(settings.SENTRY_DSN), enable_tracing=True)
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialisation au démarrage de l'application."""
+    # Créer les tables si elles n'existent pas
+    Base.metadata.create_all(bind=engine)
+    print(f"✅ FastAPI démarré — Environnement : {ENVIRONMENT}")
+    yield
+    # Nettoyage à l'arrêt (optionnel)
+    print("🛑 FastAPI arrêté")
 
 app = FastAPI(
-    title=settings.PROJECT_NAME,
-    openapi_url=f"{settings.API_V1_STR}/openapi.json",
-    generate_unique_id_function=custom_generate_unique_id,
+    title=f"FastAPI Full-Stack [{ENVIRONMENT.upper()}]",
+    description=f"API Backend · Déployée sur Kubernetes (K3s) · {ENVIRONMENT}",
+    version="1.0.0",
+    # root_path indispensable : Traefik retire /api avant d'envoyer à FastAPI
+    # mais FastAPI doit savoir qu'il est sous /api pour les URLs Swagger
+    root_path="/api",
+    docs_url="/docs",
+    redoc_url="/redoc",
+    openapi_url="/openapi.json",
+    lifespan=lifespan,
 )
 
-# Set all CORS enabled origins
-if settings.all_cors_origins:
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=settings.all_cors_origins,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+# CORS — adapter selon l'environnement
+allowed_origins = [
+    f"https://{DOMAINS.get(ENVIRONMENT, '*')}",
+    "http://localhost:3000",
+    "http://localhost:5173",
+]
 
-app.include_router(api_router, prefix=settings.API_V1_STR)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+# Routes
+app.include_router(health.router, prefix="/health", tags=["Health"])
+
+@app.get("/", tags=["Root"])
+def root():
+    return {
+        "message": "FastAPI Full-Stack opérationnel ✅",
+        "environment": ENVIRONMENT,
+        "domain": DOMAINS.get(ENVIRONMENT, "unknown"),
+        "version": "1.0.0",
+    }
